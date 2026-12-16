@@ -8,9 +8,10 @@ from typing import Any, cast
 from urllib.parse import unquote
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from yarl import URL
 
+from clients.plugin.errors import PluginNotImplementedError
 from configs import dify_config
 from core.helper.http_client_pooling import get_pooled_http_client
 from core.plugin.endpoint.exc import EndpointSetupFailedError
@@ -79,7 +80,7 @@ _httpx_client: httpx.Client = get_pooled_http_client(
 
 
 @contextmanager
-def use_plugin_daemon_request_timeout(timeout_seconds: float) -> Generator[None, None, None]:
+def use_plugin_daemon_request_timeout(timeout_seconds: float) -> Generator[None]:
     """Temporarily shorten plugin-daemon requests made in the current context."""
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be greater than zero")
@@ -118,6 +119,11 @@ def _normalize_plugin_daemon_response_for_type(json_response: Any, type_: type[o
 
 
 class BasePluginClient:
+    def __init__(self, *, plugin_unique_identifier: str | None = None) -> None:
+        if plugin_unique_identifier == "":
+            raise ValueError("Plugin unique identifier must not be empty")
+        self._plugin_unique_identifier = plugin_unique_identifier
+
     def _request(
         self,
         method: str,
@@ -147,9 +153,9 @@ class BasePluginClient:
 
         try:
             response = _httpx_client.request(**request_kwargs)
-        except httpx.RequestError:
+        except httpx.RequestError as caught_error:
             logger.exception("Request to Plugin Daemon Service failed")
-            raise PluginDaemonInnerError(code=-500, message="Request to Plugin Daemon Service failed")
+            raise PluginDaemonInnerError(code=-500, message="Request to Plugin Daemon Service failed") from caught_error
 
         return response
 
@@ -180,6 +186,10 @@ class BasePluginClient:
         prepared_headers["X-Api-Key"] = dify_config.PLUGIN_DAEMON_KEY
         prepared_headers.setdefault("Accept-Encoding", "gzip, deflate, br")
 
+        from services.plugin.dispatch_identity import prepare_dispatch_identity
+
+        prepare_dispatch_identity(path, prepared_headers, self._plugin_unique_identifier)
+
         # Inject traceparent header for distributed tracing
         self._inject_trace_headers(prepared_headers)
 
@@ -187,10 +197,7 @@ class BasePluginClient:
             data if isinstance(data, (bytes, str, dict)) or data is None else None
         )
         if isinstance(data, dict):
-            if prepared_headers.get("Content-Type") == "application/json":
-                prepared_data = json.dumps(data)
-            else:
-                prepared_data = data
+            prepared_data = json.dumps(data) if prepared_headers.get("Content-Type") == "application/json" else data
 
         return str(url), prepared_headers, prepared_data, params, files
 
@@ -227,7 +234,7 @@ class BasePluginClient:
         headers: dict[str, str] | None = None,
         data: bytes | dict[str, Any] | None = None,
         files: dict[str, Any] | None = None,
-    ) -> Generator[str, None, None]:
+    ) -> Generator[str]:
         """
         Make a stream request to the plugin daemon inner API
         """
@@ -248,18 +255,27 @@ class BasePluginClient:
 
         try:
             with _httpx_client.stream(**stream_kwargs) as response:
+                response.raise_for_status()
                 for raw_line in response.iter_lines():
                     if not raw_line:
                         continue
                     line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
                     line = line.strip()
+                    if line.startswith(":"):
+                        continue
                     if line.startswith("data:"):
                         line = line[5:].strip()
                     if line:
                         yield line
-        except httpx.RequestError:
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            description = f"Plugin daemon returned HTTP {status}"
+            if status < 500:
+                raise PluginDaemonClientSideError(description=description) from exc
+            raise PluginDaemonInternalServerError(description=description) from exc
+        except httpx.RequestError as exc:
             logger.exception("Stream request to Plugin Daemon Service failed")
-            raise PluginDaemonInnerError(code=-500, message="Request to Plugin Daemon Service failed")
+            raise PluginDaemonInnerError(code=-500, message="Request to Plugin Daemon Service failed") from exc
 
     def _stream_request_with_model[T: BaseModel | dict[str, Any] | list[Any] | bool | str](
         self,
@@ -270,7 +286,7 @@ class BasePluginClient:
         data: bytes | dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         files: dict[str, Any] | None = None,
-    ) -> Generator[T, None, None]:
+    ) -> Generator[T]:
         """
         Make a stream request to the plugin daemon inner API and yield the response as a model.
         """
@@ -306,6 +322,9 @@ class BasePluginClient:
     ) -> T:
         """
         Make a request to the plugin daemon inner API and return the response as a model.
+
+        Nonzero codes expect a JSON-encoded daemon error. An invalid error message raises
+        ValueError with the original message and code.
         """
         try:
             response = self._request(method, path, headers, data, params, files)
@@ -313,9 +332,9 @@ class BasePluginClient:
         except httpx.HTTPStatusError as e:
             logger.exception("Failed to request plugin daemon, status: %s, url: %s", e.response.status_code, path)
             if e.response.status_code < 500:
-                raise PluginDaemonClientSideError(description=str(e))
+                raise PluginDaemonClientSideError(description=str(e)) from e
             else:
-                raise PluginDaemonInternalServerError(description=str(e))
+                raise PluginDaemonInternalServerError(description=str(e)) from e
         except Exception as e:
             msg = f"Failed to request plugin daemon, url: {path}"
             logger.exception("Failed to request plugin daemon, url: %s", path)
@@ -338,7 +357,7 @@ class BasePluginClient:
 
         if rep.code != 0:
             try:
-                error = PluginDaemonError.model_validate(json.loads(rep.message))
+                error = PluginDaemonError.model_validate_json(rep.message)
             except Exception as e:
                 raise ValueError(f"{rep.message}, code: {rep.code}") from e
 
@@ -358,37 +377,35 @@ class BasePluginClient:
         data: bytes | dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         files: dict[str, Any] | None = None,
-    ) -> Generator[T, None, None]:
+    ) -> Generator[T]:
         """
         Make a stream request to the plugin daemon inner API and yield the response as a model.
+
+        Code -500 expects a JSON-encoded daemon error. An invalid error message raises
+        PluginDaemonInnerError with the original message and code.
         """
         for line in self._stream_request(method, path, params, headers, data, files):
             try:
                 rep = PluginDaemonBasicResponse[type_].model_validate_json(line)  # type: ignore
-            except (ValueError, TypeError):
-                # TODO modify this when line_data has code and message
-                try:
-                    line_data = json.loads(line)
-                except (ValueError, TypeError):
-                    raise ValueError(line)
-                # If the dictionary contains the `error` key, use its value as the argument
-                # for `ValueError`.
-                # Otherwise, use the `line` to provide better contextual information about the error.
-                raise ValueError(line_data.get("error", line))
+            except ValidationError as exc:
+                raise PluginDaemonInternalServerError("Invalid response from plugin daemon") from exc
 
             if rep.code != 0:
                 if rep.code == -500:
                     try:
-                        error = PluginDaemonError.model_validate(json.loads(rep.message))
-                    except Exception as e:
+                        error = PluginDaemonError.model_validate_json(rep.message)
+                    except ValidationError as e:
                         raise PluginDaemonInnerError(code=rep.code, message=rep.message) from e
 
-                    logger.error("Error in stream response for plugin %s", rep.__dict__)
-                    self._handle_plugin_daemon_error(error.error_type, error.message)
-                raise ValueError(f"plugin daemon: {rep.message}, code: {rep.code}")
+                    # Plugin error text can contain credentials.
+                    logger.error("Error in plugin daemon stream response: code=%s", rep.code)
+                    try:
+                        self._handle_plugin_daemon_error(error.error_type, error.message)
+                    except (json.JSONDecodeError, ValidationError) as exc:
+                        raise PluginDaemonInternalServerError("Invalid error response from plugin daemon") from exc
+                raise PluginDaemonInnerError(code=rep.code, message=rep.message)
             if rep.data is None:
-                frame = inspect.currentframe()
-                raise ValueError(f"got empty data from plugin daemon: {frame.f_lineno if frame else 'unknown'}")
+                raise PluginDaemonInternalServerError("got empty data from plugin daemon")
             yield rep.data
 
     def _handle_plugin_daemon_error(self, error_type: str, message: str):
@@ -402,6 +419,8 @@ class BasePluginClient:
                 error_object = json.loads(message)
                 invoke_error_type = error_object.get("error_type")
                 match invoke_error_type:
+                    case NotImplementedError.__name__:
+                        raise PluginNotImplementedError(description=message)
                     case InvokeRateLimitError.__name__:
                         raise InvokeRateLimitError(description=error_object.get("message"))
                     case InvokeAuthorizationError.__name__:
